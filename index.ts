@@ -359,8 +359,12 @@ routes["/board/:id"] = {
     const amMod = board.created_by === user || isMod(boardId, user);
     let body = `<h1>${esc(board.name)}</h1><p class="small">${esc(board.description || "")}</p><p class="small">Created by ${esc(board.created_by)}</p>`;
     body += `<a href="/boards">All boards</a> `;
-    if (amMod) body += `<a href="/board/${boardId}/mod">Moderators</a> `;
-    body += `<h2>Create a topic</h2><form method="post" action="/board/${boardId}/topics"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Title <input name="title" required></label><button type="submit">Ask</button></form>`;
+    if (amMod) body += `<a href="/board/${boardId}/mod">Moderators</a> <a href="/board/${boardId}/edit">Edit board</a> `;
+    if (board.created_by === user) {
+      const topicCount = (db.query("SELECT COUNT(*) AS c FROM topics WHERE board_id = ?").get(boardId) as { c: number }).c;
+      if (topicCount === 0) body += `<form method="post" action="/board/${boardId}/delete" style="border:none;display:inline" onsubmit="return confirm('Delete this board?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete board</button></form>`;
+    }
+    body += `<h2>Create a topic</h2><form method="post" action="/board/${boardId}/topics"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Title <input name="title" required></label><label>Your question <textarea name="content" required></textarea></label><button type="submit">Ask</button></form>`;
     body += `<h2>Topics</h2>`;
     if (topics.length === 0) body += `<p>No topics yet. Create one.</p>`;
     else {
@@ -380,9 +384,53 @@ routes["/board/:id/topics"] = {
     const boardId = Number(req.params?.id ?? 0);
     const form = await req.formData();
     const title = String(form.get("title") ?? "").trim();
-    if (!title) return redirect(`/board/${boardId}`);
-    db.query("INSERT INTO topics (board_id, title, author) VALUES (?, ?, ?)").run(boardId, title, user);
+    const content = String(form.get("content") ?? "").trim();
+    if (!title || !content) return redirect(`/board/${boardId}`);
+    const row = db.query("INSERT INTO topics (board_id, title, author) VALUES (?, ?, ?) RETURNING id").get(boardId, title, user) as { id: number };
+    const topicId = row.id;
+    db.query("INSERT INTO posts (topic_id, author, content) VALUES (?, ?, ?)").run(topicId, user, content);
+    return redirect(`/board/${boardId}/topic/${topicId}`);
+  },
+};
+
+routes["/board/:id/edit"] = {
+  GET: (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    const boardId = Number(req.params?.id ?? 0);
+    const board = db.query("SELECT * FROM boards WHERE id = ?").get(boardId) as any | undefined;
+    if (!board) return html(req, `<h1>Board not found</h1><a href="/boards">Back</a>`, 404);
+    if (board.created_by !== user && !isMod(boardId, user)) return html(req, `<h1>Not a moderator</h1><a href="/board/${boardId}">Back</a>`, 403);
+    const body = `<h1>Edit board — ${esc(board.name)}</h1><a href="/board/${boardId}">Back</a><form method="post" action="/board/${boardId}/edit"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Board name <input name="name" required value="${esc(board.name)}"></label><label>Description <textarea name="description">${esc(board.description || "")}</textarea></label><button type="submit">Save changes</button></form>`;
+    return html(req, body);
+  },
+  POST: async (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    const boardId = Number(req.params?.id ?? 0);
+    const board = db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId) as any;
+    if (!board || (board.created_by !== user && !isMod(boardId, user))) return redirect(`/board/${boardId}`);
+    const form = await req.formData();
+    const name = String(form.get("name") ?? "").trim();
+    const description = String(form.get("description") ?? "").trim();
+    if (!name) return redirect(`/board/${boardId}/edit`);
+    db.query("UPDATE boards SET name = ?, description = ? WHERE id = ?").run(name, description, boardId);
     return redirect(`/board/${boardId}`);
+  },
+};
+
+routes["/board/:id/delete"] = {
+  POST: (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    const boardId = Number(req.params?.id ?? 0);
+    const board = db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId) as any;
+    if (!board || board.created_by !== user) return redirect(`/board/${boardId}`);
+    const topicCount = (db.query("SELECT COUNT(*) AS c FROM topics WHERE board_id = ?").get(boardId) as { c: number }).c;
+    if (topicCount > 0) return html(req, `<h1>Board not empty</h1><p>Delete all topics first.</p><a href="/board/${boardId}">Back</a>`, 400);
+    db.query("DELETE FROM board_moderators WHERE board_id = ?").run(boardId);
+    db.query("DELETE FROM boards WHERE id = ?").run(boardId);
+    return redirect("/boards");
   },
 };
 
