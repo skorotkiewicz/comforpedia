@@ -57,7 +57,7 @@ interface Req extends Request {
 }
 type Handler = (req: Req) => Response | Promise<Response>;
 
-const sessions = new Map<string, { username: string; expires: number }>();
+const sessions = new Map<string, { username: string; csrf: string; expires: number }>();
 
 function esc(s: unknown): string {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -82,9 +82,28 @@ function currentUser(req: Req): string | null {
   return s.username;
 }
 
+function csrfToken(req: Req): string | null {
+  const cookie = req.headers.get("cookie") ?? "";
+  const match = cookie.match(/(?:^|;\s*)sid=([^;]+)/);
+  const sid = match?.[1];
+  if (!sid) return null;
+  const s = sessions.get(sid);
+  if (!s || s.expires < Date.now()) return null;
+  return s.csrf;
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let result = 0;
+  for (let i = 0; i < a.length; i++) {
+    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return result === 0;
+}
+
 function makeSession(username: string): string {
   const id = crypto.randomUUID();
-  sessions.set(id, { username, expires: Date.now() + 7 * 24 * 60 * 60 * 1000 });
+  sessions.set(id, { username, csrf: crypto.randomUUID(), expires: Date.now() + 7 * 24 * 60 * 60 * 1000 });
   return id;
 }
 
@@ -113,7 +132,7 @@ function redirect(path: string, sid?: string): Response {
 function nav(req: Req): string {
   const user = currentUser(req);
   if (user) {
-    return `<nav><a href="/">Home</a> <a href="/boards">Boards</a> <a href="/wiki">Wiki</a> <strong>${esc(user)}</strong> <form action="/logout" method="post" style="display:inline;margin:0"><button type="submit">Logout</button></form></nav>`;
+    return `<nav><a href="/">Home</a> <a href="/boards">Boards</a> <a href="/wiki">Wiki</a> <strong>${esc(user)}</strong> <form action="/logout" method="post" style="display:inline;margin:0"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit">Logout</button></form></nav>`;
   }
   return `<nav><a href="/">Home</a> <a href="/register">Register</a> <a href="/login">Login</a></nav>`;
 }
@@ -142,6 +161,7 @@ textarea { min-height: 120px; font-family: inherit; }
 .msg { margin: 1rem 0; padding: 0.5rem; background: #ffe6e6; border: 1px solid #f99; border-radius: 3px; }
 .ok { background: #e6ffe6; border-color: #9f9; }
 a.del { color: #a00; text-decoration: none; font-size: 0.9rem; }
+button.del { background: none; border: 0; outline: none; box-shadow: none; padding: 0; margin: 0; color: #a00; cursor: pointer; font: inherit; text-decoration: underline; font-size: 0.9rem; -webkit-appearance: none; }
 .wiki-content { white-space: pre-wrap; background: #fafafa; border: 1px solid #ddd; padding: 1rem; border-radius: 4px; margin: 1rem 0; }
 .small { font-size: 0.85rem; color: #555; }
 code { background: #eee; padding: 0 0.2rem; border-radius: 2px; }
@@ -151,11 +171,13 @@ const EMPTY_DB_MSG = "This community is empty. The first thing to do is register
 
 // ---------------- Auth pages ----------------
 
-function authPage(active: "login" | "register", msg = "", cls = ""): string {
+function authPage(req: Req, active: "login" | "register", msg = "", cls = ""): string {
+  const csrf = `<input type="hidden" name="csrf" value="${esc(csrfToken(req))}">`;
   return `
     <h1>${active === "register" ? "Register" : "Login"}</h1>
     ${msg ? `<div class="msg ${cls}">${esc(msg)}</div>` : ""}
     <form method="post">
+      ${csrf}
       <label>Username <input name="username" required autocomplete="username"></label>
       ${active === "login" ? `<label>Password <input name="password" type="password" required autocomplete="current-password"></label>` : ""}
       <button type="submit">${active === "register" ? "Register" : "Login"}</button>
@@ -179,13 +201,13 @@ const routes: Record<string, { GET?: Handler; POST?: Handler }> = {};
 routes["/"] = {
   GET: (req) => {
     const user = currentUser(req);
-    if (!user) return html(req, authPage("login"));
+    if (!user) return html(req, authPage(req, "login"));
     const boards = db.query(
       "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC",
     ).all() as any[];
     const wiki = db.query("SELECT title, updated_at FROM wiki_pages ORDER BY updated_at DESC LIMIT 5").all() as any[];
     let body = `<h1>Home</h1><p class="small">Welcome, ${esc(user)}. You are a member of this community.</p>`;
-    body += `<h2>Create a board</h2><form method="post" action="/boards"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
+    body += `<h2>Create a board</h2><form method="post" action="/boards"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
     body += `<h2>Boards</h2>`;
     if (boards.length === 0) body += `<p>${EMPTY_DB_MSG}</p>`;
     else {
@@ -212,17 +234,17 @@ routes["/"] = {
 routes["/register"] = {
   GET: (req) => {
     if (currentUser(req)) return redirect("/");
-    return html(req, authPage("register"));
+    return html(req, authPage(req, "register"));
   },
   POST: async (req) => {
     const form = await req.formData();
     const username = String(form.get("username") ?? "").trim();
     if (!username || username.length > 50) {
-      return html(req, authPage("register", "Invalid username.", ""));
+      return html(req, authPage(req, "register", "Invalid username.", ""));
     }
     const exists = db.query("SELECT 1 FROM users WHERE username = ?").get(username);
     if (exists) {
-      return html(req, authPage("register", "Username already taken.", ""));
+      return html(req, authPage(req, "register", "Username already taken.", ""));
     }
     const plain = genPassword();
     const hash = await Bun.password.hash(plain);
@@ -235,7 +257,7 @@ routes["/register"] = {
 routes["/login"] = {
   GET: (req) => {
     if (currentUser(req)) return redirect("/");
-    return html(req, authPage("login"));
+    return html(req, authPage(req, "login"));
   },
   POST: async (req) => {
     const form = await req.formData();
@@ -243,7 +265,7 @@ routes["/login"] = {
     const password = String(form.get("password") ?? "");
     const row = db.query("SELECT password_hash FROM users WHERE username = ?").get(username) as { password_hash: string } | undefined;
     if (!row || !(await Bun.password.verify(password, row.password_hash))) {
-      return html(req, authPage("login", "Invalid username or password.", ""));
+      return html(req, authPage(req, "login", "Invalid username or password.", ""));
     }
     const sid = makeSession(username);
     return redirect("/", sid);
@@ -267,7 +289,7 @@ routes["/boards"] = {
       "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC",
     ).all() as any[];
     let body = `<h1>Boards</h1><a href="/">Home</a>`;
-    body += `<h2>Create a board</h2><form method="post" action="/boards"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
+    body += `<h2>Create a board</h2><form method="post" action="/boards"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
     body += `<h2>All boards</h2>`;
     if (boards.length === 0) body += `<p>${EMPTY_DB_MSG}</p>`;
     else {
@@ -307,7 +329,7 @@ routes["/board/:id"] = {
     let body = `<h1>${esc(board.name)}</h1><p class="small">${esc(board.description || "")}</p><p class="small">Created by ${esc(board.created_by)}</p>`;
     body += `<a href="/boards">All boards</a> `;
     if (amMod) body += `<a href="/board/${boardId}/mod">Moderators</a> `;
-    body += `<h2>Create a topic</h2><form method="post" action="/board/${boardId}/topics"><label>Title <input name="title" required></label><button type="submit">Ask</button></form>`;
+    body += `<h2>Create a topic</h2><form method="post" action="/board/${boardId}/topics"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Title <input name="title" required></label><button type="submit">Ask</button></form>`;
     body += `<h2>Topics</h2>`;
     if (topics.length === 0) body += `<p>No topics yet. Create one.</p>`;
     else {
@@ -345,13 +367,13 @@ routes["/board/:id/topic/:tid"] = {
     const amMod = (db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId) as { created_by: string } | undefined)?.created_by === user || isMod(boardId, user);
     let body = `<h1>${esc(topic.title)}</h1><p class="small">Board: <a href="/board/${boardId}">${esc(boardName)}</a> | by ${esc(topic.author)}</p>`;
     body += `<a href="/board/${boardId}">Back to board</a> `;
-    if (amMod) body += `<a class="del" href="/board/${boardId}/topic/${topicId}/delete" onclick="return confirm('Delete topic?')">Delete topic</a>`;
-    body += `<h2>Replies</h2><form method="post" action="/board/${boardId}/topic/${topicId}/posts"><label>Your answer <textarea name="content" required></textarea></label><button type="submit">Post</button></form>`;
+    if (amMod) body += `<form method="post" action="/board/${boardId}/topic/${topicId}/delete" style="border:none;display:inline" onsubmit="return confirm('Delete topic?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete topic</button></form>`;
+    body += `<h2>Replies</h2><form method="post" action="/board/${boardId}/topic/${topicId}/posts"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Your answer <textarea name="content" required></textarea></label><button type="submit">Post</button></form>`;
     if (posts.length === 0) body += `<p>No replies yet.</p>`;
     else {
       for (const p of posts) {
         body += `<div style="border:1px solid #ddd;padding:0.5rem;margin:0.5rem 0;border-radius:4px"><p class="small">${esc(p.author)} <span class="small">${esc(p.created_at)}</span></p><div>${esc(p.content)}</div>`;
-        if (amMod) body += ` <a class="del" href="/board/${boardId}/topic/${topicId}/post/${p.id}/delete" onclick="return confirm('Delete post?')">Delete</a>`;
+        if (amMod) body += ` <form method="post" action="/board/${boardId}/topic/${topicId}/post/${p.id}/delete" style="border:none;display:inline" onsubmit="return confirm('Delete post?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete</button></form>`;
         body += `</div>`;
       }
     }
@@ -418,11 +440,11 @@ routes["/board/:id/mod"] = {
     body += `<h2>Current moderators</h2><ul>`;
     for (const m of mods) {
       body += `<li>${esc(m.username)}${m.username === board.created_by ? " (creator)" : ""}${
-        m.username === user ? "" : ` <a class="del" href="/board/${boardId}/mod/remove/${encodeURIComponent(m.username)}" onclick="return confirm('Remove moderator?')">Remove</a>`
+        m.username === user ? "" : ` <form method="post" action="/board/${boardId}/mod/remove/${encodeURIComponent(m.username)}" style="border:none;display:inline" onsubmit="return confirm('Remove moderator?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Remove</button></form>`
       }</li>`;
     }
     body += `</ul>`;
-    body += `<h2>Add moderator</h2><form method="post" action="/board/${boardId}/mod"><label>Username <input name="username" required></label><button type="submit">Add moderator</button></form>`;
+    body += `<h2>Add moderator</h2><form method="post" action="/board/${boardId}/mod"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Username <input name="username" required></label><button type="submit">Add moderator</button></form>`;
     return html(req, body);
   },
   POST: async (req) => {
@@ -463,7 +485,7 @@ routes["/wiki"] = {
     const user = currentUser(req);
     const pages = db.query("SELECT title, author, updated_at FROM wiki_pages ORDER BY updated_at DESC").all() as any[];
     let body = `<h1>Wiki</h1><a href="/">Home</a>`;
-    if (user) body += ` <h2>Create / edit a page</h2><form method="post" action="/wiki"><label>Page title <input name="title" required></label><label>Content <textarea name="content"></textarea></label><button type="submit">Save page</button></form>`;
+    if (user) body += ` <h2>Create / edit a page</h2><form method="post" action="/wiki"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Page title <input name="title" required></label><label>Content <textarea name="content"></textarea></label><button type="submit">Save page</button></form>`;
     body += `<h2>Pages</h2>`;
     if (pages.length === 0) body += `<p>No wiki pages yet.</p>`;
     else {
@@ -503,7 +525,7 @@ routes["/wiki/:title"] = {
     let body = `<h1>${esc(page.title)}</h1><p class="small">by ${esc(page.author)} · updated ${esc(page.updated_at)}</p><a href="/wiki">Wiki index</a>`;
     body += `<div class="wiki-content">${esc(page.content)}</div>`;
     if (user) {
-      body += `<h2>Edit</h2><form method="post" action="/wiki/${encodeURIComponent(page.title)}"><label>Content <textarea name="content">${esc(page.content)}</textarea></label><button type="submit">Save</button></form>`;
+      body += `<h2>Edit</h2><form method="post" action="/wiki/${encodeURIComponent(page.title)}"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Content <textarea name="content">${esc(page.content)}</textarea></label><button type="submit">Save</button></form>`;
     }
     return html(req, body);
   },
@@ -522,12 +544,22 @@ routes["/wiki/:title"] = {
 
 serve({
   development: { hmr: true, console: true },
-  fetch(req) {
+  fetch: async (req) => {
     const url = new URL(req.url);
     const m = matchRoute(url.pathname);
     if (!m) return new Response("Not found", { status: 404 });
     const handler = req.method === "GET" ? m.handler.GET : m.handler.POST;
     if (!handler) return new Response("Method not allowed", { status: 405 });
+
+    if (req.method === "POST" && url.pathname !== "/register" && url.pathname !== "/login") {
+      const expected = csrfToken(req);
+      if (!expected) return new Response("Missing session", { status: 403 });
+      const clone = req.clone();
+      const form = await clone.formData();
+      const got = String(form.get("csrf") ?? "");
+      if (!got || !timingSafeEqual(got, expected)) return new Response("Invalid CSRF token", { status: 403 });
+    }
+
     const r = req as Req;
     r.params = m.params;
     return handler(r);
