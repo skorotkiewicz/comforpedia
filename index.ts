@@ -248,12 +248,13 @@ function redirect(path: string, sid?: string): Response {
 function nav(req: Req): string {
   const user = currentUser(req);
   if (user) {
-    return `<nav><a href="/">Home</a> <a href="/wiki">Wiki</a> <a href="/search">Search</a> <a href="/password">Password</a> <strong>${esc(user)}</strong> <form action="/logout" method="post" style="display:inline;margin:0"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit">Logout</button></form></nav>`;
+    return `<nav><a href="/">Home</a> <a href="/wiki">Wiki</a> <a href="/search">Search</a> <a href="/password">Password</a>${staffLinks(user)} <strong>${esc(user)}</strong> <form action="/logout" method="post" style="display:inline;margin:0"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit">Logout</button></form></nav>`;
   }
   return `<nav><a href="/">Home</a> <a href="/wiki">Wiki</a> <a href="/register">Register</a> <a href="/login">Login</a></nav>`;
 }
 
 function isMod(boardId: number, username: string): boolean {
+  if (isAdmin(username)) return true;
   return !!db.query("SELECT 1 FROM board_moderators WHERE board_id = ? AND username = ?").get(boardId, username);
 }
 
@@ -460,6 +461,7 @@ routes["/login"] = {
       return html(req, authPage(req, "login", "Invalid username or password.", ""));
     }
     loginLimits.delete(pairKey);
+    if (isBanned(username)) return html(req, authPage(req, "login", "This account is banned.", ""), 403);
     return redirect("/", makeSession(username));
   },
 };
@@ -616,6 +618,7 @@ routes["/board/:id/topic/:tid"] = {
     else {
       for (const [i, p] of posts.entries()) {
         body += `<article><h3><span>${esc(p.created_at)} UTC</span><span>#${offset + i + 1}</span></h3><div class="post"><aside><strong>${esc(p.author)}</strong></aside><div class="text">${rich(p.content)}`;
+        if (p.author !== user) body += `<div class="actions"><a href="/report/${p.id}">Report</a></div>`;
         if (amMod || p.author === user) {
           const base = `/board/${boardId}/topic/${topicId}/post/${p.id}`;
           body += `<div class="actions">${amMod || isFresh(p.created_at) ? `<a href="${base}/edit">Edit</a> ` : ""}`;
@@ -915,6 +918,134 @@ routes["/new-page"] = {
   GET: (req) => {
     if (!currentUser(req)) return redirect("/login");
     return html(req, `<h1>Create a page</h1><a href="/wiki">Back</a><form method="post" action="/wiki"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Page title <input name="title" required></label><label>Content <textarea name="content"></textarea></label><button type="submit">Save page</button></form>`);
+  },
+};
+
+// ---- admin and reports ----
+db.exec(`
+  CREATE TABLE IF NOT EXISTS bans (username TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+  CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL, reporter TEXT NOT NULL,
+    reason TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), handled_by TEXT
+  );
+`);
+
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "";
+if (ADMIN_PASSWORD) {
+  if (ADMIN_PASSWORD.length < 8) throw new Error("ADMIN_PASSWORD needs 8 characters or more");
+  db.query("INSERT INTO users (username, password_hash) VALUES ('admin', ?) ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash").run(await Bun.password.hash(ADMIN_PASSWORD));
+  db.query("DELETE FROM sessions WHERE username = 'admin'").run();
+  db.query("DELETE FROM bans WHERE username = 'admin'").run();
+}
+
+function isAdmin(username: string): boolean {
+  return !!ADMIN_PASSWORD && username === "admin";
+}
+
+function isBanned(username: string): boolean {
+  return !!db.query("SELECT 1 FROM bans WHERE username = ?").get(username);
+}
+
+function openReports(user: string): any[] {
+  const rows = db.query("SELECT r.id, r.reporter, r.reason, p.id AS post_id, p.author, p.content, t.id AS topic_id, t.title, t.board_id FROM reports r JOIN posts p ON p.id = r.post_id JOIN topics t ON t.id = p.topic_id WHERE r.handled_by IS NULL ORDER BY r.id").all() as any[];
+  return rows.filter((r) => isMod(r.board_id, user));
+}
+
+function staffLinks(user: string): string {
+  const staff = isAdmin(user) || !!db.query("SELECT 1 FROM board_moderators WHERE username = ?").get(user);
+  return (staff ? ` <a href="/reports">Reports (${openReports(user).length})</a>` : "") + (isAdmin(user) ? ` <a href="/admin">Admin</a>` : "");
+}
+
+function actionButton(req: Req, url: string, action: string, id: unknown, label: string): string {
+  return `<form method="post" action="${url}" style="display:inline" onsubmit="return confirm('Are you sure?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="id" value="${esc(id)}"><button type="submit" class="del">${label}</button></form> `;
+}
+
+function removeTopicById(topicId: number): void {
+  db.query("DELETE FROM posts WHERE topic_id = ?").run(topicId);
+  db.query("DELETE FROM topics WHERE id = ?").run(topicId);
+}
+
+routes["/report/:pid"] = {
+  GET: (req) => {
+    if (!currentUser(req)) return redirect("/login");
+    return html(req, `<h1>Report post</h1><form method="post" action="/report/${Number(req.params?.pid)}"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Why? <textarea name="reason" required maxlength="1000"></textarea></label><button type="submit">Send report</button></form>`);
+  },
+  POST: async (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    const postId = Number(req.params?.pid);
+    const reason = String((await req.formData()).get("reason") ?? "").trim();
+    if (!reason || reason.length > 1000 || !db.query("SELECT 1 FROM posts WHERE id = ?").get(postId)) return html(req, "<h1>Invalid report</h1>", 400);
+    if (!db.query("SELECT 1 FROM reports WHERE post_id = ? AND reporter = ? AND handled_by IS NULL").get(postId, user)) {
+      db.query("INSERT INTO reports (post_id, reporter, reason) VALUES (?, ?, ?)").run(postId, user, reason);
+    }
+    return html(req, `<h1>Report sent</h1><a href="/">Home</a>`);
+  },
+};
+
+routes["/reports"] = {
+  GET: (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    let body = `<h1>Open reports</h1>`;
+    for (const r of openReports(user)) {
+      body += `<h2>${esc(r.title)}</h2><div class="wiki-content"><a href="/board/${r.board_id}/topic/${r.topic_id}">Open topic</a><br>Post by <strong>${esc(r.author)}</strong>:<br>${rich(r.content)}<hr>${esc(r.reporter)} reported: ${esc(r.reason)}<br>${actionButton(req, "/reports", "dismiss", r.id, "Dismiss")}${actionButton(req, "/reports", "delete", r.id, "Delete post (opening post: whole topic)")}</div>`;
+    }
+    return html(req, body);
+  },
+  POST: async (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    const form = await req.formData();
+    const report = openReports(user).find((r) => r.id === Number(form.get("id")));
+    if (!report) return redirect("/reports");
+    db.query("UPDATE reports SET handled_by = ? WHERE id = ?").run(user, report.id);
+    if (form.get("action") === "delete") {
+      const first = db.query("SELECT MIN(id) AS id FROM posts WHERE topic_id = ?").get(report.topic_id) as { id: number };
+      if (first.id === report.post_id) removeTopicById(report.topic_id);
+      else db.query("DELETE FROM posts WHERE id = ?").run(report.post_id);
+    }
+    return redirect("/reports");
+  },
+};
+
+routes["/admin"] = {
+  GET: (req) => {
+    const user = currentUser(req);
+    if (!user || !isAdmin(user)) return html(req, "<h1>Admins only</h1>", 403);
+    const users = db.query("SELECT u.username, b.username AS banned FROM users u LEFT JOIN bans b ON b.username = u.username WHERE u.username != 'admin' ORDER BY u.id DESC").all() as any[];
+    const boards = db.query("SELECT id, name FROM boards ORDER BY id").all() as any[];
+    const pages = db.query("SELECT id, title FROM wiki_pages ORDER BY title").all() as any[];
+    let body = `<h1>Admin</h1><p class="small">To delete single topics or posts, open them: you moderate every board.</p><h2>Users</h2><ul>`;
+    for (const u of users) body += `<li>${esc(u.username)} ${actionButton(req, "/admin", u.banned ? "unban" : "ban", u.username, u.banned ? "Unban" : "Ban")}</li>`;
+    body += `</ul><h2>Boards (deleting removes all topics and posts)</h2><ul>`;
+    for (const b of boards) body += `<li><a href="/board/${b.id}">${esc(b.name)}</a> ${actionButton(req, "/admin", "board", b.id, "Delete")}</li>`;
+    body += `</ul><h2>Wiki pages (deleting removes history too)</h2><ul>`;
+    for (const w of pages) body += `<li><a href="/wiki/${encodeURIComponent(w.title)}">${esc(w.title)}</a> ${actionButton(req, "/admin", "wiki", w.id, "Delete")}</li>`;
+    return html(req, body + `</ul>`);
+  },
+  POST: async (req) => {
+    const user = currentUser(req);
+    if (!user || !isAdmin(user)) return html(req, "<h1>Admins only</h1>", 403);
+    const form = await req.formData();
+    const action = String(form.get("action"));
+    const id = String(form.get("id") ?? "");
+    db.transaction(() => {
+      if (action === "ban" && id !== "admin") {
+        db.query("INSERT OR IGNORE INTO bans (username) VALUES (?)").run(id);
+        db.query("DELETE FROM sessions WHERE username = ?").run(id);
+      } else if (action === "unban") {
+        db.query("DELETE FROM bans WHERE username = ?").run(id);
+      } else if (action === "board") {
+        for (const t of db.query("SELECT id FROM topics WHERE board_id = ?").all(Number(id)) as any[]) removeTopicById(t.id);
+        db.query("DELETE FROM board_moderators WHERE board_id = ?").run(Number(id));
+        db.query("DELETE FROM boards WHERE id = ?").run(Number(id));
+      } else if (action === "wiki") {
+        db.query("DELETE FROM wiki_revisions WHERE title = (SELECT title FROM wiki_pages WHERE id = ?)").run(Number(id));
+        db.query("DELETE FROM wiki_pages WHERE id = ?").run(Number(id));
+      }
+    })();
+    return redirect("/admin");
   },
 };
 
