@@ -422,7 +422,7 @@ routes["/board/:id/mod"] = {
       }</li>`;
     }
     body += `</ul>`;
-    body += `<h2>Add moderator</h2><form method="post" action="/board/${boardId}/mod/add"><label>Username <input name="username" required></label><button type="submit">Add moderator</button></form>`;
+    body += `<h2>Add moderator</h2><form method="post" action="/board/${boardId}/mod"><label>Username <input name="username" required></label><button type="submit">Add moderator</button></form>`;
     return html(req, body);
   },
   POST: async (req) => {
