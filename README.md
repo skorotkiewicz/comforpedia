@@ -31,3 +31,4 @@ bun check index.ts
 
 - Sessions are in-memory only - restarting the server logs everyone out.
 - Set `NODE_ENV=production` to turn off development mode.
+- Set `ADMIN_PASSWORD=<pass>` and run `bun run index.ts` then login with user `admin` and your `<pass>` to access `/admin`
