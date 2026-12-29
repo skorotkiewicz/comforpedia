@@ -1,0 +1,33 @@
+# comforpedia
+
+A community-built forum and wiki. Starts completely empty - everything (boards, topics, wiki pages, moderators) is created by users after registering.
+
+## Run
+
+```bash
+bun install
+bun index.ts
+```
+
+Then open `http://localhost:3000/`.
+
+## How it works
+
+- **Register** with only a username - you're given a system-generated password to save.
+- **Log in** with that password.
+- **Create boards** - the board creator becomes its moderator and can add/remove other moderators.
+- **Create topics** (with a title and your question/content) and **reply** to them.
+- **Create and edit wiki pages** - any logged-in user can make pages.
+- **Delete** your own posts; moderators can delete any post or topic on their board; board creators can delete empty boards.
+- Everything is saved to `forum.sqlite` (created on first run).
+
+## Type check
+
+```bash
+bun check index.ts
+```
+
+## Notes
+
+- Sessions are in-memory only - restarting the server logs everyone out.
+- Set `NODE_ENV=production` to turn off development mode.
