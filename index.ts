@@ -141,6 +141,25 @@ function isMod(boardId: number, username: string): boolean {
   return !!db.query("SELECT 1 FROM board_moderators WHERE board_id = ? AND username = ?").get(boardId, username);
 }
 
+const PAGE_SIZE = 10;
+
+function pageFromReq(req: Req): number {
+  const page = Number(new URL(req.url).searchParams.get("page"));
+  return Number.isFinite(page) && page > 0 ? page : 1;
+}
+
+function offsetFor(page: number): number {
+  return (page - 1) * PAGE_SIZE;
+}
+
+function pagerHtml(baseUrl: string, page: number, pageSize: number, total: number): string {
+  const totalPages = Math.ceil(total / pageSize);
+  if (totalPages <= 1) return "";
+  const prev = page > 1 ? `<a href="${baseUrl}?page=${page - 1}">‹ Prev</a>` : `<span style="color:#999">‹ Prev</span>`;
+  const next = page < totalPages ? `<a href="${baseUrl}?page=${page + 1}">Next ›</a>` : `<span style="color:#999">Next ›</span>`;
+  return `<div class="pager" style="margin:1rem 0">${prev} <strong>Page ${page} of ${totalPages}</strong> ${next}</div>`;
+}
+
 const CSS = `
 * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; line-height: 1.5; }
 body { margin: 0; padding: 1rem; max-width: 800px; margin: 0 auto; }
@@ -164,6 +183,7 @@ a.del { color: #a00; text-decoration: none; font-size: 0.9rem; }
 button.del { background: none; border: 0; outline: none; box-shadow: none; padding: 0; margin: 0; color: #a00; cursor: pointer; font: inherit; text-decoration: underline; font-size: 0.9rem; -webkit-appearance: none; }
 .wiki-content { white-space: pre-wrap; background: #fafafa; border: 1px solid #ddd; padding: 1rem; border-radius: 4px; margin: 1rem 0; }
 .small { font-size: 0.85rem; color: #555; }
+.pager a { margin: 0 0.4rem; text-decoration: none; color: #0066cc; }
 code { background: #eee; padding: 0 0.2rem; border-radius: 2px; }
 `;
 
@@ -202,9 +222,12 @@ routes["/"] = {
   GET: (req) => {
     const user = currentUser(req);
     if (!user) return html(req, authPage(req, "login"));
+    const page = pageFromReq(req);
+    const offset = offsetFor(page);
+    const totalBoards = (db.query("SELECT COUNT(*) AS c FROM boards").get() as { c: number }).c;
     const boards = db.query(
-      "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC",
-    ).all() as any[];
+      "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC LIMIT ? OFFSET ?",
+    ).all(PAGE_SIZE, offset) as any[];
     const wiki = db.query("SELECT title, updated_at FROM wiki_pages ORDER BY updated_at DESC LIMIT 5").all() as any[];
     let body = `<h1>Home</h1><p class="small">Welcome, ${esc(user)}. You are a member of this community.</p>`;
     body += `<h2>Create a board</h2><form method="post" action="/boards"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
@@ -219,6 +242,7 @@ routes["/"] = {
       }
       body += `</table>`;
     }
+    body += pagerHtml("/", page, PAGE_SIZE, totalBoards);
     body += `<h2>Recent wiki pages</h2>`;
     if (wiki.length === 0) body += `<p>No wiki pages yet.</p>`;
     else {
@@ -285,9 +309,12 @@ routes["/boards"] = {
   GET: (req) => {
     const user = currentUser(req);
     if (!user) return redirect("/login");
+    const page = pageFromReq(req);
+    const offset = offsetFor(page);
+    const totalBoards = (db.query("SELECT COUNT(*) AS c FROM boards").get() as { c: number }).c;
     const boards = db.query(
-      "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC",
-    ).all() as any[];
+      "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC LIMIT ? OFFSET ?",
+    ).all(PAGE_SIZE, offset) as any[];
     let body = `<h1>Boards</h1><a href="/">Home</a>`;
     body += `<h2>Create a board</h2><form method="post" action="/boards"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
     body += `<h2>All boards</h2>`;
@@ -301,6 +328,7 @@ routes["/boards"] = {
       }
       body += `</table>`;
     }
+    body += pagerHtml("/boards", page, PAGE_SIZE, totalBoards);
     return html(req, body);
   },
   POST: async (req) => {
@@ -324,7 +352,10 @@ routes["/board/:id"] = {
     const boardId = Number(req.params?.id ?? 0);
     const board = db.query("SELECT * FROM boards WHERE id = ?").get(boardId) as any | undefined;
     if (!board) return html(req, `<h1>Board not found</h1><a href="/boards">Back</a>`, 404);
-    const topics = db.query("SELECT * FROM topics WHERE board_id = ? ORDER BY created_at DESC").all(boardId) as any[];
+    const page = pageFromReq(req);
+    const offset = offsetFor(page);
+    const totalTopics = (db.query("SELECT COUNT(*) AS c FROM topics WHERE board_id = ?").get(boardId) as { c: number }).c;
+    const topics = db.query("SELECT * FROM topics WHERE board_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?").all(boardId, PAGE_SIZE, offset) as any[];
     const amMod = board.created_by === user || isMod(boardId, user);
     let body = `<h1>${esc(board.name)}</h1><p class="small">${esc(board.description || "")}</p><p class="small">Created by ${esc(board.created_by)}</p>`;
     body += `<a href="/boards">All boards</a> `;
@@ -337,6 +368,7 @@ routes["/board/:id"] = {
       for (const t of topics) body += `<li><a href="/board/${boardId}/topic/${t.id}">${esc(t.title)}</a> <span class="small">by ${esc(t.author)}</span></li>`;
       body += `</ul>`;
     }
+    body += pagerHtml(`/board/${boardId}`, page, PAGE_SIZE, totalTopics);
     return html(req, body);
   },
 };
@@ -363,7 +395,10 @@ routes["/board/:id/topic/:tid"] = {
     const topic = db.query("SELECT * FROM topics WHERE id = ? AND board_id = ?").get(topicId, boardId) as any | undefined;
     if (!topic) return html(req, `<h1>Topic not found</h1><a href="/board/${boardId}">Back</a>`, 404);
     const boardName = (db.query("SELECT name FROM boards WHERE id = ?").get(boardId) as any).name;
-    const posts = db.query("SELECT * FROM posts WHERE topic_id = ? ORDER BY created_at ASC").all(topicId) as any[];
+    const page = pageFromReq(req);
+    const offset = offsetFor(page);
+    const totalPosts = (db.query("SELECT COUNT(*) AS c FROM posts WHERE topic_id = ?").get(topicId) as { c: number }).c;
+    const posts = db.query("SELECT * FROM posts WHERE topic_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?").all(topicId, PAGE_SIZE, offset) as any[];
     const amMod = (db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId) as { created_by: string } | undefined)?.created_by === user || isMod(boardId, user);
     let body = `<h1>${esc(topic.title)}</h1><p class="small">Board: <a href="/board/${boardId}">${esc(boardName)}</a> | by ${esc(topic.author)}</p>`;
     body += `<a href="/board/${boardId}">Back to board</a> `;
@@ -377,6 +412,7 @@ routes["/board/:id/topic/:tid"] = {
         body += `</div>`;
       }
     }
+    body += pagerHtml(`/board/${boardId}/topic/${topicId}`, page, PAGE_SIZE, totalPosts);
     return html(req, body);
   },
 };
@@ -483,7 +519,10 @@ routes["/board/:id/mod/remove/:username"] = {
 routes["/wiki"] = {
   GET: (req) => {
     const user = currentUser(req);
-    const pages = db.query("SELECT title, author, updated_at FROM wiki_pages ORDER BY updated_at DESC").all() as any[];
+    const page = pageFromReq(req);
+    const offset = offsetFor(page);
+    const totalPages = (db.query("SELECT COUNT(*) AS c FROM wiki_pages").get() as { c: number }).c;
+    const pages = db.query("SELECT title, author, updated_at FROM wiki_pages ORDER BY updated_at DESC LIMIT ? OFFSET ?").all(PAGE_SIZE, offset) as any[];
     let body = `<h1>Wiki</h1><a href="/">Home</a>`;
     if (user) body += ` <h2>Create / edit a page</h2><form method="post" action="/wiki"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Page title <input name="title" required></label><label>Content <textarea name="content"></textarea></label><button type="submit">Save page</button></form>`;
     body += `<h2>Pages</h2>`;
@@ -493,6 +532,7 @@ routes["/wiki"] = {
       for (const p of pages) body += `<li><a href="/wiki/${encodeURIComponent(p.title)}">${esc(p.title)}</a> <span class="small">by ${esc(p.author)}</span></li>`;
       body += `</ul>`;
     }
+    body += pagerHtml("/wiki", page, PAGE_SIZE, totalPages);
     return html(req, body);
   },
   POST: async (req) => {
