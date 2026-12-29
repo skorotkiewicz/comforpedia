@@ -370,6 +370,7 @@ function genPassword(): string {
 }
 
 // ---------------- Routes ----------------
+const NO_IP = process.env.NOIP === "1";
 
 const routes: Record<string, { GET?: Handler; POST?: Handler }> = {};
 
@@ -415,14 +416,19 @@ routes["/register"] = {
     if (!username || username.length > 50) {
       return html(req, authPage(req, "register", "Invalid username.", ""));
     }
-    const exists = db.query("SELECT 1 FROM users WHERE username = ?").get(username);
+    const exists = db.query("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE").get(username);
     if (exists) {
       return html(req, authPage(req, "register", "Username already taken.", ""));
     }
-    const ip = req.clientIp ?? "unknown";
-    if (rateLimited(signupLimits, ip, 10, 60 * 60 * 1000)) {
-      return html(req, authPage(req, "register", "Too many new accounts from this connection. Try again later.", ""), 429);
+    // const ip = req.clientIp ?? "unknown";
+    // if (rateLimited(signupLimits, ip, 10, 60 * 60 * 1000)) {
+    //   return html(req, authPage(req, "register", "Too many new accounts from this connection. Try again later.", ""), 429);
+    // }
+    const signupKey = NO_IP ? "all" : req.clientIp ?? "unknown";
+    if (rateLimited(signupLimits, signupKey, NO_IP ? 30 : 10, 60 * 60 * 1000)) {
+      return html(req, authPage(req, "register", "Too many new accounts. Try again later.", ""), 429);
     }
+    //
     const plain = genPassword();
     const hash = await Bun.password.hash(plain);
     db.query("INSERT INTO users (username, password_hash) VALUES (?, ?)").run(username, hash);
@@ -443,19 +449,18 @@ routes["/login"] = {
     if (!username || username.length > 50 || password.length > 1024) {
       return html(req, authPage(req, "login", "Invalid username or password.", ""), 400);
     }
-    const row = db.query("SELECT password_hash FROM users WHERE username = ?").get(username) as { password_hash: string } | undefined;
-    const ip = req.clientIp ?? "unknown";
-    const pairKey = `${ip}:${username.toLowerCase()}`;
-    if (rateLimited(loginLimits, `ip:${ip}`, 40, 15 * 60 * 1000) ||
-        rateLimited(loginLimits, `pair:${pairKey}`, 10, 15 * 60 * 1000)) {
+    const row = db.query("SELECT password_hash FROM users WHERE username = ?").get(username) as { password_hash: string } | null;
+    const ip = NO_IP ? null : req.clientIp ?? "unknown";
+    const pairKey = `pair:${ip ?? "any"}:${username.toLowerCase()}`;
+    if ((ip && rateLimited(loginLimits, `ip:${ip}`, 40, 15 * 60 * 1000)) ||
+        rateLimited(loginLimits, pairKey, 10, 15 * 60 * 1000)) {
       return html(req, authPage(req, "login", "Too many attempts. Try again later.", ""), 429);
     }
     if (!row || !(await Bun.password.verify(password, row.password_hash))) {
       return html(req, authPage(req, "login", "Invalid username or password.", ""));
     }
-    loginLimits.delete(`pair:${pairKey}`);
-    const sid = makeSession(username);
-    return redirect("/", sid);
+    loginLimits.delete(pairKey);
+    return redirect("/", makeSession(username));
   },
 };
 
@@ -503,7 +508,9 @@ routes["/board/:id"] = {
     const page = pageFromReq(req);
     const offset = offsetFor(page);
     const totalTopics = (db.query("SELECT COUNT(*) AS c FROM topics WHERE board_id = ?").get(boardId) as { c: number }).c;
-    const topics = db.query("SELECT * FROM topics WHERE board_id = ? ORDER BY id DESC LIMIT ? OFFSET ?").all(boardId, PAGE_SIZE, offset) as any[];
+    // const topics = db.query("SELECT * FROM topics WHERE board_id = ? ORDER BY id DESC LIMIT ? OFFSET ?").all(boardId, PAGE_SIZE, offset) as any[];
+    const topics = db.query("SELECT * FROM topics t WHERE board_id = ? ORDER BY (SELECT MAX(id) FROM posts WHERE topic_id = t.id) DESC LIMIT ? OFFSET ?").all(boardId, PAGE_SIZE, offset) as any[];
+    //
     const amMod = board.created_by === user || isMod(boardId, user);
     let body = `<h1>${esc(board.name)}</h1><p class="small">${esc(board.description || "")}</p><p class="small">Created by ${esc(board.created_by)}</p>`;
     body += `<a href="/boards">All boards</a> `;
@@ -512,7 +519,7 @@ routes["/board/:id"] = {
       const topicCount = (db.query("SELECT COUNT(*) AS c FROM topics WHERE board_id = ?").get(boardId) as { c: number }).c;
       if (topicCount === 0) body += `<form method="post" action="/board/${boardId}/delete" style="border:none;display:inline" onsubmit="return confirm('Delete this board?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete board</button></form>`;
     }
-    body += `<h2>Create a topic</h2><form method="post" action="/board/${boardId}/topics"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Title <input name="title" required></label><label>Your question <textarea name="content" required></textarea></label><button type="submit">Ask</button></form>`;
+    body += `<p><a href="/board/${boardId}/new-topic">+ Post new topic</a></p>`;
     body += `<h2>Topics</h2>`;
     if (topics.length === 0) body += `<p>No topics yet. Create one.</p>`;
     else {
@@ -604,11 +611,17 @@ routes["/board/:id/topic/:tid"] = {
     let body = `<h1>${esc(topic.title)}</h1><p class="small">Board: <a href="/board/${boardId}">${esc(boardName)}</a> | by ${esc(topic.author)}</p>`;
     body += `<a href="/board/${boardId}">Back to board</a> `;
     if (amMod) body += `<form method="post" action="/board/${boardId}/topic/${topicId}/delete" style="border:none;display:inline" onsubmit="return confirm('Delete topic?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete topic</button></form>`;
+    const firstId = (db.query("SELECT MIN(id) AS id FROM posts WHERE topic_id = ?").get(topicId) as { id: number | null }).id;
     if (posts.length === 0) body += `<p>No replies yet.</p>`;
     else {
       for (const [i, p] of posts.entries()) {
         body += `<article><h3><span>${esc(p.created_at)} UTC</span><span>#${offset + i + 1}</span></h3><div class="post"><aside><strong>${esc(p.author)}</strong></aside><div class="text">${rich(p.content)}`;
-        if (amMod || p.author === user) body += `<div class="actions"><form method="post" action="/board/${boardId}/topic/${topicId}/post/${p.id}/delete" style="display:inline" onsubmit="return confirm('Delete post?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete</button></form></div>`;
+        if (amMod || p.author === user) {
+          const base = `/board/${boardId}/topic/${topicId}/post/${p.id}`;
+          body += `<div class="actions">${amMod || isFresh(p.created_at) ? `<a href="${base}/edit">Edit</a> ` : ""}`;
+          if (p.id !== firstId) body += `<form method="post" action="${base}/delete" style="display:inline" onsubmit="return confirm('Delete post?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete</button></form>`;
+          body += `</div>`;
+        }
         body += `</div></div></article>`;
       }
     }
@@ -645,6 +658,7 @@ routes["/board/:id/topic/:tid/delete"] = {
     if (!board || (board.created_by !== user && !isMod(boardId, user))) return redirect(`/board/${boardId}`);
     if (!topicOnBoard(boardId, topicId)) return redirect(`/board/${boardId}`);
     const removeTopic = db.transaction(() => {
+      db.query("DELETE FROM posts WHERE topic_id = ?").run(topicId);
       db.query("DELETE FROM topics WHERE id = ? AND board_id = ?").run(topicId, boardId);
     });
     removeTopic();
@@ -669,6 +683,54 @@ routes["/board/:id/topic/:tid/post/:pid/delete"] = {
     }
     db.query("DELETE FROM posts WHERE id = ?").run(postId);
     return redirect(`/board/${boardId}/topic/${topicId}`);
+  },
+};
+
+const EDIT_MINUTES = 15;
+
+// created_at is stored as UTC "YYYY-MM-DD HH:MM:SS"
+function isFresh(createdAt: string): boolean {
+  return Date.now() - Date.parse(createdAt.replace(" ", "T") + "Z") < EDIT_MINUTES * 60 * 1000;
+}
+
+function editablePost(req: Req, user: string) {
+  const boardId = Number(req.params?.id);
+  const topicId = Number(req.params?.tid);
+  const post = db.query("SELECT p.id, p.author, p.content, p.created_at, b.created_by FROM posts p JOIN topics t ON t.id = p.topic_id JOIN boards b ON b.id = t.board_id WHERE p.id = ? AND t.id = ? AND b.id = ?").get(Number(req.params?.pid), topicId, boardId) as any;
+  if (!post) return null;
+  const mod = post.created_by === user || isMod(boardId, user);
+  if (!mod && !(post.author === user && isFresh(post.created_at))) return null;
+  return { ...post, boardId, topicId, url: `/board/${boardId}/topic/${topicId}` };
+}
+
+routes["/board/:id/topic/:tid/post/:pid/edit"] = {
+  GET: (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    const post = editablePost(req, user);
+    if (!post) return html(req, `<h1>You can't edit this post</h1>`, 403);
+    return html(req, `<h1>Edit post</h1><a href="${post.url}">Back</a><form method="post" action="${post.url}/post/${post.id}/edit"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Message <textarea name="content" required>${esc(post.content)}</textarea></label><button type="submit">Save</button></form>`);
+  },
+  POST: async (req) => {
+    const user = currentUser(req);
+    if (!user) return redirect("/login");
+    const post = editablePost(req, user);
+    if (!post) return html(req, `<h1>You can't edit this post</h1>`, 403);
+    const content = String((await req.formData()).get("content") ?? "").trim();
+    if (!content || content.length > 20_000) return html(req, `<h1>Posts must contain 1–20,000 characters</h1>`, 400);
+    db.query("UPDATE posts SET content = ? WHERE id = ?").run(content, post.id);
+    const n = (db.query("SELECT COUNT(*) AS c FROM posts WHERE topic_id = ? AND id <= ?").get(post.topicId, post.id) as { c: number }).c;
+    return redirect(`${post.url}?page=${Math.ceil(n / PAGE_SIZE)}`);
+  },
+};
+
+routes["/board/:id/new-topic"] = {
+  GET: (req) => {
+    if (!currentUser(req)) return redirect("/login");
+    const boardId = Number(req.params?.id);
+    const board = db.query("SELECT name FROM boards WHERE id = ?").get(boardId) as { name: string } | null;
+    if (!board) return html(req, `<h1>Board not found</h1><a href="/">Back</a>`, 404);
+    return html(req, `<h1>Post new topic in ${esc(board.name)}</h1><a href="/board/${boardId}">Back</a><form method="post" action="/board/${boardId}/topics"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><label>Title <input name="title" required maxlength="120"></label><label>Your question <textarea name="content" required maxlength="20000"></textarea></label><button type="submit">Ask</button></form>`);
   },
 };
 
@@ -875,8 +937,8 @@ serve({
       }
       const expected = csrfToken(req);
       if (expected) {
-        const clone = req.clone();
-        const form = await clone.formData();
+        const form = await req.clone().formData().catch(() => null);
+        if (!form) return new Response("Bad request", { status: 400 });
         const got = String(form.get("csrf") ?? "");
         if (!got || !timingSafeEqual(got, expected)) return new Response("Invalid CSRF token", { status: 403 });
       }
@@ -884,7 +946,7 @@ serve({
 
     const r = req as Req;
     r.params = m.params;
-    r.clientIp = server.requestIP(req)?.address ?? "unknown";
+    r.clientIp = NO_IP ? undefined : server.requestIP(req)?.address ?? "unknown";
     return handler(r);
   },
 });
