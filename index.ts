@@ -52,6 +52,11 @@ db.exec(`
   );
 `);
 
+interface Req extends Request {
+  params?: Record<string, string>;
+}
+type Handler = (req: Req) => Response | Promise<Response>;
+
 const sessions = new Map<string, { username: string; expires: number }>();
 
 function esc(s: unknown): string {
@@ -64,13 +69,14 @@ function esc(s: unknown): string {
   }[c]!));
 }
 
-function currentUser(req: Request): string | null {
+function currentUser(req: Req): string | null {
   const cookie = req.headers.get("cookie") ?? "";
   const match = cookie.match(/(?:^|;\s*)sid=([^;]+)/);
-  if (!match) return null;
-  const s = sessions.get(match[1]);
+  const sid = match?.[1];
+  if (!sid) return null;
+  const s = sessions.get(sid);
   if (!s || s.expires < Date.now()) {
-    sessions.delete(match[1]);
+    sessions.delete(sid);
     return null;
   }
   return s.username;
@@ -82,13 +88,14 @@ function makeSession(username: string): string {
   return id;
 }
 
-function destroySession(req: Request): void {
+function destroySession(req: Req): void {
   const cookie = req.headers.get("cookie") ?? "";
   const match = cookie.match(/(?:^|;\s*)sid=([^;]+)/);
-  if (match) sessions.delete(match[1]);
+  const dsid = match?.[1];
+  if (dsid) sessions.delete(dsid);
 }
 
-function html(req: Request, body: string, status = 200, sid?: string): Response {
+function html(req: Req, body: string, status = 200, sid?: string): Response {
   const headers = new Headers({ "Content-Type": "text/html; charset=utf-8" });
   if (sid) headers.set("Set-Cookie", `sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`);
   return new Response(
@@ -103,16 +110,12 @@ function redirect(path: string, sid?: string): Response {
   return new Response(null, { status: 302, headers });
 }
 
-function nav(req: Request): string {
+function nav(req: Req): string {
   const user = currentUser(req);
   if (user) {
     return `<nav><a href="/">Home</a> <a href="/boards">Boards</a> <a href="/wiki">Wiki</a> <strong>${esc(user)}</strong> <form action="/logout" method="post" style="display:inline;margin:0"><button type="submit">Logout</button></form></nav>`;
   }
   return `<nav><a href="/">Home</a> <a href="/register">Register</a> <a href="/login">Login</a></nav>`;
-}
-
-function requireAuth(req: Request): string | null {
-  return currentUser(req);
 }
 
 function isMod(boardId: number, username: string): boolean {
@@ -141,14 +144,14 @@ textarea { min-height: 120px; font-family: inherit; }
 a.del { color: #a00; text-decoration: none; font-size: 0.9rem; }
 .wiki-content { white-space: pre-wrap; background: #fafafa; border: 1px solid #ddd; padding: 1rem; border-radius: 4px; margin: 1rem 0; }
 .small { font-size: 0.85rem; color: #555; }
+code { background: #eee; padding: 0 0.2rem; border-radius: 2px; }
 `;
 
 const EMPTY_DB_MSG = "This community is empty. The first thing to do is register.";
 
 // ---------------- Auth pages ----------------
 
-function authPage(req: Request, active: "login" | "register", msg = "", cls = ""): string {
-  const showRegister = active === "register" || !msg;
+function authPage(active: "login" | "register", msg = "", cls = ""): string {
   return `
     <h1>${active === "register" ? "Register" : "Login"}</h1>
     ${msg ? `<div class="msg ${cls}">${esc(msg)}</div>` : ""}
@@ -163,24 +166,34 @@ function authPage(req: Request, active: "login" | "register", msg = "", cls = ""
   `;
 }
 
+function genPassword(): string {
+  const buf = new Uint8Array(12);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 // ---------------- Routes ----------------
 
-const routes: Record<string, { GET?: (req: Request) => Response; POST?: (req: Request) => Response }> = {};
+const routes: Record<string, { GET?: Handler; POST?: Handler }> = {};
 
 routes["/"] = {
   GET: (req) => {
     const user = currentUser(req);
-    if (!user) return html(req, authPage(req, "login"));
-    const boards = db.query("SELECT b.id, b.name, b.description, b.created_by, b.created_at, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC").all();
-    const wiki = db.query("SELECT title, updated_at FROM wiki_pages ORDER BY updated_at DESC LIMIT 5").all();
+    if (!user) return html(req, authPage("login"));
+    const boards = db.query(
+      "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC",
+    ).all() as any[];
+    const wiki = db.query("SELECT title, updated_at FROM wiki_pages ORDER BY updated_at DESC LIMIT 5").all() as any[];
     let body = `<h1>Home</h1><p class="small">Welcome, ${esc(user)}. You are a member of this community.</p>`;
     body += `<h2>Create a board</h2><form method="post" action="/boards"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
     body += `<h2>Boards</h2>`;
     if (boards.length === 0) body += `<p>${EMPTY_DB_MSG}</p>`;
     else {
-      body += `<table><tr><th>Board</th><th>Description</th><th>Topics</th><th>Created by</th></tr>`;
-      for (const b of boards as any[]) {
-        body += `<tr><td><a href="/board/${b.id}">${esc(b.name)}</a></td><td>${esc(b.description)}</td><td>${b.topics}</td><td>${esc(b.created_by)}${b.created_by === user ? " (you, moderator)" : ""}</td></tr>`;
+      body += `<table><tr><th>Board</th><th>Description</th><th>Topics</th><th>Created by</th><th>Your role</th></tr>`;
+      for (const b of boards) {
+        const isCreator = b.created_by === user;
+        const mod = isCreator || isMod(b.id, user);
+        body += `<tr><td><a href="/board/${b.id}">${esc(b.name)}</a></td><td>${esc(b.description)}</td><td>${b.topics}</td><td>${esc(b.created_by)}</td><td>${mod ? "Moderator" : "Member"}${isCreator ? " (creator)" : ""}</td></tr>`;
       }
       body += `</table>`;
     }
@@ -188,7 +201,7 @@ routes["/"] = {
     if (wiki.length === 0) body += `<p>No wiki pages yet.</p>`;
     else {
       body += `<ul>`;
-      for (const w of wiki as any[]) body += `<li><a href="/wiki/${encodeURIComponent(w.title)}">${esc(w.title)}</a></li>`;
+      for (const w of wiki) body += `<li><a href="/wiki/${encodeURIComponent(w.title)}">${esc(w.title)}</a></li>`;
       body += `</ul>`;
     }
     return html(req, body);
@@ -199,22 +212,22 @@ routes["/"] = {
 routes["/register"] = {
   GET: (req) => {
     if (currentUser(req)) return redirect("/");
-    return html(req, authPage(req, "register"));
+    return html(req, authPage("register"));
   },
   POST: async (req) => {
     const form = await req.formData();
     const username = String(form.get("username") ?? "").trim();
     if (!username || username.length > 50) {
-      return html(req, authPage(req, "register", "Invalid username.", ""));
+      return html(req, authPage("register", "Invalid username.", ""));
     }
     const exists = db.query("SELECT 1 FROM users WHERE username = ?").get(username);
     if (exists) {
-      return html(req, authPage(req, "register", "Username already taken.", ""));
+      return html(req, authPage("register", "Username already taken.", ""));
     }
-    const plain = crypto.randomBytes(12).toString("base64url");
+    const plain = genPassword();
     const hash = await Bun.password.hash(plain);
     db.query("INSERT INTO users (username, password_hash) VALUES (?, ?)").run(username, hash);
-    const body = `<h1>Registered</h1><p>Account created for <strong>${esc(username)}</strong>.</p><p class="msg">Your password: <code>${esc(plain)}</code></p><p class="small">Save this password. You will need it to log in.</p><p><a href="/login">Log in</a></p>`;
+    const body = `<h1>Registered</h1><p>Account created for <strong>${esc(username)}</strong>.</p><p class="msg ok">Your password: <code>${esc(plain)}</code></p><p class="small">Save this password. You will need it to log in.</p><p><a href="/login">Log in</a></p>`;
     return html(req, body);
   },
 };
@@ -222,7 +235,7 @@ routes["/register"] = {
 routes["/login"] = {
   GET: (req) => {
     if (currentUser(req)) return redirect("/");
-    return html(req, authPage(req, "login"));
+    return html(req, authPage("login"));
   },
   POST: async (req) => {
     const form = await req.formData();
@@ -230,7 +243,7 @@ routes["/login"] = {
     const password = String(form.get("password") ?? "");
     const row = db.query("SELECT password_hash FROM users WHERE username = ?").get(username) as { password_hash: string } | undefined;
     if (!row || !(await Bun.password.verify(password, row.password_hash))) {
-      return html(req, authPage(req, "login", "Invalid username or password.", ""));
+      return html(req, authPage("login", "Invalid username or password.", ""));
     }
     const sid = makeSession(username);
     return redirect("/", sid);
@@ -250,14 +263,16 @@ routes["/boards"] = {
   GET: (req) => {
     const user = currentUser(req);
     if (!user) return redirect("/login");
-    const boards = db.query("SELECT b.id, b.name, b.description, b.created_by, b.created_at, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC").all();
+    const boards = db.query(
+      "SELECT b.id, b.name, b.description, b.created_by, COUNT(t.id) AS topics FROM boards b LEFT JOIN topics t ON t.board_id = b.id GROUP BY b.id ORDER BY b.created_at DESC",
+    ).all() as any[];
     let body = `<h1>Boards</h1><a href="/">Home</a>`;
     body += `<h2>Create a board</h2><form method="post" action="/boards"><label>Board name <input name="name" required></label><label>Description <textarea name="description"></textarea></label><button type="submit">Create board</button></form>`;
     body += `<h2>All boards</h2>`;
     if (boards.length === 0) body += `<p>${EMPTY_DB_MSG}</p>`;
     else {
       body += `<table><tr><th>Board</th><th>Description</th><th>Topics</th><th>Created by</th><th>Your role</th></tr>`;
-      for (const b of boards as any[]) {
+      for (const b of boards) {
         const isCreator = b.created_by === user;
         const mod = isCreator || isMod(b.id, user);
         body += `<tr><td><a href="/board/${b.id}">${esc(b.name)}</a></td><td>${esc(b.description)}</td><td>${b.topics}</td><td>${esc(b.created_by)}</td><td>${mod ? "Moderator" : "Member"}${isCreator ? " (creator)" : ""}</td></tr>`;
@@ -273,8 +288,8 @@ routes["/boards"] = {
     const name = String(form.get("name") ?? "").trim();
     const description = String(form.get("description") ?? "").trim();
     if (!name) return redirect("/boards");
-    const info = db.query("INSERT INTO boards (name, description, created_by) VALUES (?, ?, ?)").run(name, description, user);
-    const boardId = Number(info.meta?.last_rowid ?? info.lastInsertRowid);
+    const row = db.query("INSERT INTO boards (name, description, created_by) VALUES (?, ?, ?) RETURNING id").get(name, description, user) as { id: number };
+    const boardId = row.id;
     db.query("INSERT INTO board_moderators (board_id, username) VALUES (?, ?)").run(boardId, user);
     return redirect(`/board/${boardId}`);
   },
@@ -287,7 +302,7 @@ routes["/board/:id"] = {
     const boardId = Number(req.params?.id ?? 0);
     const board = db.query("SELECT * FROM boards WHERE id = ?").get(boardId) as any | undefined;
     if (!board) return html(req, `<h1>Board not found</h1><a href="/boards">Back</a>`, 404);
-    const topics = db.query("SELECT * FROM topics WHERE board_id = ? ORDER BY created_at DESC").all(boardId);
+    const topics = db.query("SELECT * FROM topics WHERE board_id = ? ORDER BY created_at DESC").all(boardId) as any[];
     const amMod = board.created_by === user || isMod(boardId, user);
     let body = `<h1>${esc(board.name)}</h1><p class="small">${esc(board.description || "")}</p><p class="small">Created by ${esc(board.created_by)}</p>`;
     body += `<a href="/boards">All boards</a> `;
@@ -297,7 +312,7 @@ routes["/board/:id"] = {
     if (topics.length === 0) body += `<p>No topics yet. Create one.</p>`;
     else {
       body += `<ul>`;
-      for (const t of topics as any[]) body += `<li><a href="/board/${boardId}/topic/${t.id}">${esc(t.title)}</a> <span class="small">by ${esc(t.author)}</span></li>`;
+      for (const t of topics) body += `<li><a href="/board/${boardId}/topic/${t.id}">${esc(t.title)}</a> <span class="small">by ${esc(t.author)}</span></li>`;
       body += `</ul>`;
     }
     return html(req, body);
@@ -325,15 +340,16 @@ routes["/board/:id/topic/:tid"] = {
     const topicId = Number(req.params?.tid ?? 0);
     const topic = db.query("SELECT * FROM topics WHERE id = ? AND board_id = ?").get(topicId, boardId) as any | undefined;
     if (!topic) return html(req, `<h1>Topic not found</h1><a href="/board/${boardId}">Back</a>`, 404);
-    const posts = db.query("SELECT * FROM posts WHERE topic_id = ? ORDER BY created_at ASC").all(topicId);
-    const amMod = db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId)?.created_by === user || isMod(boardId, user);
-    let body = `<h1>${esc(topic.title)}</h1><p class="small">Board: <a href="/board/${boardId}">${esc(String((db.query("SELECT name FROM boards WHERE id = ?").get(boardId) as any).name))}</a> | by ${esc(topic.author)}</p>`;
+    const boardName = (db.query("SELECT name FROM boards WHERE id = ?").get(boardId) as any).name;
+    const posts = db.query("SELECT * FROM posts WHERE topic_id = ? ORDER BY created_at ASC").all(topicId) as any[];
+    const amMod = (db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId) as { created_by: string } | undefined)?.created_by === user || isMod(boardId, user);
+    let body = `<h1>${esc(topic.title)}</h1><p class="small">Board: <a href="/board/${boardId}">${esc(boardName)}</a> | by ${esc(topic.author)}</p>`;
     body += `<a href="/board/${boardId}">Back to board</a> `;
     if (amMod) body += `<a class="del" href="/board/${boardId}/topic/${topicId}/delete" onclick="return confirm('Delete topic?')">Delete topic</a>`;
     body += `<h2>Replies</h2><form method="post" action="/board/${boardId}/topic/${topicId}/posts"><label>Your answer <textarea name="content" required></textarea></label><button type="submit">Post</button></form>`;
     if (posts.length === 0) body += `<p>No replies yet.</p>`;
     else {
-      for (const p of posts as any[]) {
+      for (const p of posts) {
         body += `<div style="border:1px solid #ddd;padding:0.5rem;margin:0.5rem 0;border-radius:4px"><p class="small">${esc(p.author)} <span class="small">${esc(p.created_at)}</span></p><div>${esc(p.content)}</div>`;
         if (amMod) body += ` <a class="del" href="/board/${boardId}/topic/${topicId}/post/${p.id}/delete" onclick="return confirm('Delete post?')">Delete</a>`;
         body += `</div>`;
@@ -433,8 +449,8 @@ routes["/board/:id/mod/remove/:username"] = {
     const boardId = Number(req.params?.id ?? 0);
     const target = decodeURIComponent(req.params?.username ?? "");
     const board = db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId) as any;
-    if (!board || board.created_by !== user) return redirect(`/board/${boardId}/mod`); // only creator can remove
-    if (target === board.created_by) return redirect(`/board/${boardId}/mod`); // cannot remove creator
+    if (!board || board.created_by !== user) return redirect(`/board/${boardId}/mod`);
+    if (target === board.created_by) return redirect(`/board/${boardId}/mod`);
     db.query("DELETE FROM board_moderators WHERE board_id = ? AND username = ?").run(boardId, target);
     return redirect(`/board/${boardId}/mod`);
   },
@@ -445,14 +461,14 @@ routes["/board/:id/mod/remove/:username"] = {
 routes["/wiki"] = {
   GET: (req) => {
     const user = currentUser(req);
-    const pages = db.query("SELECT title, author, updated_at FROM wiki_pages ORDER BY updated_at DESC").all();
+    const pages = db.query("SELECT title, author, updated_at FROM wiki_pages ORDER BY updated_at DESC").all() as any[];
     let body = `<h1>Wiki</h1><a href="/">Home</a>`;
     if (user) body += ` <h2>Create / edit a page</h2><form method="post" action="/wiki"><label>Page title <input name="title" required></label><label>Content <textarea name="content"></textarea></label><button type="submit">Save page</button></form>`;
     body += `<h2>Pages</h2>`;
     if (pages.length === 0) body += `<p>No wiki pages yet.</p>`;
     else {
       body += `<ul>`;
-      for (const p of pages as any[]) body += `<li><a href="/wiki/${encodeURIComponent(p.title)}">${esc(p.title)}</a> <span class="small">by ${esc(p.author)}</span></li>`;
+      for (const p of pages) body += `<li><a href="/wiki/${encodeURIComponent(p.title)}">${esc(p.title)}</a> <span class="small">by ${esc(p.author)}</span></li>`;
       body += `</ul>`;
     }
     return html(req, body);
@@ -506,33 +522,36 @@ routes["/wiki/:title"] = {
 
 serve({
   development: { hmr: true, console: true },
-  async fetch(req, server) {
-    // upgrade handling for websockets not needed; static routing only
+  fetch(req) {
     const url = new URL(req.url);
-    const route = routes[url.pathname];
-    // dynamic segment matching
-    let matched: { GET?: (req: Request) => Response; POST?: (req: Request) => Response; params: Record<string, string> } | null = null;
-    if (route) matched = { ...route, params: {} };
-    else {
-      for (const [pattern, handler] of Object.entries(routes)) {
-        const segs = pattern.split("/");
-        const urlSegs = url.pathname.split("/");
-        if (segs.length !== urlSegs.length) continue;
-        let ok = true;
-        const params: Record<string, string> = {};
-        for (let i = 0; i < segs.length; i++) {
-          if (segs[i].startsWith(":")) params[segs[i].slice(1)] = urlSegs[i];
-          else if (segs[i] !== urlSegs[i]) { ok = false; break; }
-        }
-        if (ok) { matched = { ...handler, params }; break; }
-      }
-    }
-    if (!matched) return new Response("Not found", { status: 404 });
-    const handler = req.method === "GET" ? matched.GET : req.method === "POST" ? matched.POST : null;
+    const m = matchRoute(url.pathname);
+    if (!m) return new Response("Not found", { status: 404 });
+    const handler = req.method === "GET" ? m.handler.GET : m.handler.POST;
     if (!handler) return new Response("Method not allowed", { status: 405 });
-    Object.defineProperty(req, "params", { value: matched.params, configurable: true });
-    return handler(req);
+    const r = req as Req;
+    r.params = m.params;
+    return handler(r);
   },
 });
 
 console.log("comforpedia running on http://localhost:3000");
+
+function matchRoute(pathname: string): { handler: { GET?: Handler; POST?: Handler }; params: Record<string, string> } | null {
+  const exact = routes[pathname];
+  if (exact) return { handler: exact, params: {} };
+  for (const [pattern, handler] of Object.entries(routes)) {
+    const segs = pattern.split("/");
+    const urlSegs = pathname.split("/");
+    if (segs.length !== urlSegs.length) continue;
+    let ok = true;
+    const params: Record<string, string> = {};
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i]!;
+      const u = urlSegs[i]!;
+      if (s.startsWith(":")) params[s.slice(1)] = u;
+      else if (s !== u) { ok = false; break; }
+    }
+    if (ok) return { handler, params };
+  }
+  return null;
+}
