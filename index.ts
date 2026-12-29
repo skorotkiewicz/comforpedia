@@ -5,6 +5,7 @@ const db = new Database("forum.sqlite");
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT UNIQUE NOT NULL,
@@ -14,6 +15,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL,
+    csrf_token TEXT NOT NULL,
     expires_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS boards (
@@ -54,10 +56,10 @@ db.exec(`
 
 interface Req extends Request {
   params?: Record<string, string>;
+  clientIp?: string;
+  anonymousCsrf?: string;
 }
 type Handler = (req: Req) => Response | Promise<Response>;
-
-const sessions = new Map<string, { username: string; csrf: string; expires: number }>();
 
 function safeDecode(v: string): string {
   try { return decodeURIComponent(v); } catch { return v; }
@@ -75,6 +77,17 @@ db.exec(`
     SELECT title, content, author, updated_at FROM wiki_pages
     WHERE title NOT IN (SELECT title FROM wiki_revisions);
 `);
+
+ db.exec(`
+   CREATE INDEX IF NOT EXISTS idx_topics_board_id_id ON topics(board_id, id DESC);
+   CREATE INDEX IF NOT EXISTS idx_posts_topic_id_id ON posts(topic_id, id);
+   CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author);
+   CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+   CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
+   CREATE INDEX IF NOT EXISTS idx_wiki_updated_at ON wiki_pages(updated_at DESC);
+   CREATE INDEX IF NOT EXISTS idx_wiki_revisions_title_id ON wiki_revisions(title, id DESC);
+   CREATE INDEX IF NOT EXISTS idx_board_moderators_username ON board_moderators(username);
+ `);
 
 function saveRevision(title: string, content: string, editor: string): void {
   const last = db.query("SELECT content FROM wiki_revisions WHERE title = ? ORDER BY id DESC LIMIT 1").get(title) as { content: string } | null;
@@ -112,9 +125,32 @@ function rich(text: string): string {
     .replace(/\[url\](https?:\/\/[^\s\[\]]+)\[\/url\]/g, '<a href="$1" rel="nofollow noopener">$1</a>');
 }
 
-const loginFails = new Map<string, { n: number; until: number }>();
+type RateLimitEntry = { count: number; resetAt: number };
+const loginLimits = new Map<string, RateLimitEntry>();
+const signupLimits = new Map<string, RateLimitEntry>();
 
-let signups = { n: 0, until: 0 };
+function rateLimited(map: Map<string, RateLimitEntry>, key: string, limit: number, windowMs: number): boolean {
+  const now = Date.now();
+  let entry = map.get(key);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + windowMs };
+    map.set(key, entry);
+  }
+  entry.count++;
+
+  // Expire stale entries and cap memory use under username/IP spray attacks.
+  if (map.size > 10_000) {
+    for (const [storedKey, stored] of map) {
+      if (stored.resetAt <= now) map.delete(storedKey);
+    }
+    while (map.size > 10_000) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+  return entry.count > limit;
+}
 
 function esc(s: unknown): string {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -126,27 +162,38 @@ function esc(s: unknown): string {
   }[c]!));
 }
 
-function currentUser(req: Req): string | null {
+function cookieValue(req: Req, name: string): string | null {
   const cookie = req.headers.get("cookie") ?? "";
-  const match = cookie.match(/(?:^|;\s*)sid=([^;]+)/);
-  const sid = match?.[1];
-  if (!sid) return null;
-  const s = sessions.get(sid);
-  if (!s || s.expires < Date.now()) {
-    sessions.delete(sid);
-    return null;
-  }
-  return s.username;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]*)`));
+  return match ? safeDecode(match[1]!) : null;
 }
 
-function csrfToken(req: Req): string | null {
-  const cookie = req.headers.get("cookie") ?? "";
-  const match = cookie.match(/(?:^|;\s*)sid=([^;]+)/);
-  const sid = match?.[1];
+function findSession(req: Req): { id: string; username: string; csrf_token: string } | null {
+  const sid = cookieValue(req, "sid");
   if (!sid) return null;
-  const s = sessions.get(sid);
-  if (!s || s.expires < Date.now()) return null;
-  return s.csrf;
+  const row = db.query(
+    "SELECT username, csrf_token, expires_at FROM sessions WHERE id = ?"
+  ).get(sid) as { username: string; csrf_token: string; expires_at: string } | null;
+  if (!row || !Number.isFinite(Date.parse(row.expires_at)) || Date.parse(row.expires_at) <= Date.now()) {
+    db.query("DELETE FROM sessions WHERE id = ?").run(sid);
+    return null;
+  }
+  return { id: sid, username: row.username, csrf_token: row.csrf_token };
+}
+
+function currentUser(req: Req): string | null {
+  return findSession(req)?.username ?? null;
+}
+
+function csrfToken(req: Req): string {
+  const session = findSession(req);
+  if (session) return session.csrf_token;
+  const existing = cookieValue(req, "csrf");
+  if (existing) return existing;
+  const token = req.anonymousCsrf ?? crypto.randomUUID();
+  req.anonymousCsrf = token;
+  return token;
 }
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -160,20 +207,31 @@ function timingSafeEqual(a: string, b: string): boolean {
 
 function makeSession(username: string): string {
   const id = crypto.randomUUID();
-  sessions.set(id, { username, csrf: crypto.randomUUID(), expires: Date.now() + 7 * 24 * 60 * 60 * 1000 });
+  const csrf = crypto.randomUUID();
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  db.query("DELETE FROM sessions WHERE expires_at <= ?").run(new Date().toISOString());
+  db.query("INSERT INTO sessions (id, username, csrf_token, expires_at) VALUES (?, ?, ?, ?)")
+    .run(id, username, csrf, expiresAt);
   return id;
 }
 
 function destroySession(req: Req): void {
-  const cookie = req.headers.get("cookie") ?? "";
-  const match = cookie.match(/(?:^|;\s*)sid=([^;]+)/);
-  const dsid = match?.[1];
-  if (dsid) sessions.delete(dsid);
+  const sid = cookieValue(req, "sid");
+  if (sid) db.query("DELETE FROM sessions WHERE id = ?").run(sid);
 }
 
 function html(req: Req, body: string, status = 200, sid?: string): Response {
-  const headers = new Headers({ "Content-Type": "text/html; charset=utf-8" });
-  if (sid) headers.set("Set-Cookie", `sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`);
+  const headers = new Headers({
+    "Content-Type": "text/html; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cache-Control": "no-store",
+  });
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  if (sid) headers.append("Set-Cookie", `sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secure}`);
+  if (req.anonymousCsrf) headers.append("Set-Cookie", `csrf=${req.anonymousCsrf}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secure}`);
   return new Response(
     `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>comforpedia</title><style>${CSS}</style></head><body><div class="wrap"><header><a href="/">comforpedia</a><p>A community forum and wiki</p></header>${nav(req)}<main>${body}</main><footer>Powered by comforpedia</footer></div></body></html>`,
     { status, headers },
@@ -182,7 +240,8 @@ function html(req: Req, body: string, status = 200, sid?: string): Response {
 
 function redirect(path: string, sid?: string): Response {
   const headers = new Headers({ Location: path });
-  if (sid) headers.set("Set-Cookie", `sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`);
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  if (sid) headers.append("Set-Cookie", `sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}${secure}`);
   return new Response(null, { status: 302, headers });
 }
 
@@ -202,7 +261,7 @@ const PAGE_SIZE = 10;
 
 function pageFromReq(req: Req): number {
   const page = Number(new URL(req.url).searchParams.get("page"));
-  return Number.isInteger(page) && page > 0 ? page : 1;
+  return Number.isSafeInteger(page) && page > 0 ? Math.min(page, 1_000_000) : 1;
 }
 
 function offsetFor(page: number): number {
@@ -360,8 +419,10 @@ routes["/register"] = {
     if (exists) {
       return html(req, authPage(req, "register", "Username already taken.", ""));
     }
-    if (Date.now() > signups.until) signups = { n: 0, until: Date.now() + 60 * 60 * 1000 };
-    if (++signups.n > 20) return html(req, authPage(req, "register", "Too many new accounts. Try again later.", ""), 429);
+    const ip = req.clientIp ?? "unknown";
+    if (rateLimited(signupLimits, ip, 10, 60 * 60 * 1000)) {
+      return html(req, authPage(req, "register", "Too many new accounts from this connection. Try again later.", ""), 429);
+    }
     const plain = genPassword();
     const hash = await Bun.password.hash(plain);
     db.query("INSERT INTO users (username, password_hash) VALUES (?, ?)").run(username, hash);
@@ -379,16 +440,20 @@ routes["/login"] = {
     const form = await req.formData();
     const username = String(form.get("username") ?? "").trim();
     const password = String(form.get("password") ?? "");
+    if (!username || username.length > 50 || password.length > 1024) {
+      return html(req, authPage(req, "login", "Invalid username or password.", ""), 400);
+    }
     const row = db.query("SELECT password_hash FROM users WHERE username = ?").get(username) as { password_hash: string } | undefined;
-    let fail = loginFails.get(username);
-    if (!fail || fail.until < Date.now()) loginFails.set(username, (fail = { n: 0, until: Date.now() + 15 * 60 * 1000 }));
-    if (++fail.n > 5) {
-      return html(req, authPage(req, "login", "Too many attempts. Try again in 15 minutes.", ""), 429);
+    const ip = req.clientIp ?? "unknown";
+    const pairKey = `${ip}:${username.toLowerCase()}`;
+    if (rateLimited(loginLimits, `ip:${ip}`, 40, 15 * 60 * 1000) ||
+        rateLimited(loginLimits, `pair:${pairKey}`, 10, 15 * 60 * 1000)) {
+      return html(req, authPage(req, "login", "Too many attempts. Try again later.", ""), 429);
     }
     if (!row || !(await Bun.password.verify(password, row.password_hash))) {
       return html(req, authPage(req, "login", "Invalid username or password.", ""));
     }
-    loginFails.delete(username);
+    loginLimits.delete(`pair:${pairKey}`);
     const sid = makeSession(username);
     return redirect("/", sid);
   },
@@ -397,7 +462,11 @@ routes["/login"] = {
 routes["/logout"] = {
   POST: (req) => {
     destroySession(req);
-    return new Response(null, { status: 302, headers: { Location: "/login", "Set-Cookie": "sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" } });
+    const headers = new Headers({ Location: "/login" });
+    const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+    headers.append("Set-Cookie", `sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`);
+    headers.append("Set-Cookie", `csrf=; Path=/; SameSite=Lax; Max-Age=0${secure}`);
+    return new Response(null, { status: 302, headers });
   },
 };
 
@@ -411,10 +480,15 @@ routes["/boards"] = {
     const form = await req.formData();
     const name = String(form.get("name") ?? "").trim();
     const description = String(form.get("description") ?? "").trim();
-    if (!name) return redirect("/boards");
-    const row = db.query("INSERT INTO boards (name, description, created_by) VALUES (?, ?, ?) RETURNING id").get(name, description, user) as { id: number };
-    const boardId = row.id;
-    db.query("INSERT INTO board_moderators (board_id, username) VALUES (?, ?)").run(boardId, user);
+    if (!name || name.length > 80 || description.length > 500) {
+      return html(req, "<h1>Invalid board</h1><p>Board names are limited to 80 characters and descriptions to 500.</p>", 400);
+    }
+    const createBoard = db.transaction(() => {
+      const row = db.query("INSERT INTO boards (name, description, created_by) VALUES (?, ?, ?) RETURNING id").get(name, description, user) as { id: number };
+      db.query("INSERT INTO board_moderators (board_id, username) VALUES (?, ?)").run(row.id, user);
+      return row.id;
+    });
+    const boardId = createBoard();
     return redirect(`/board/${boardId}`);
   },
 };
@@ -457,10 +531,15 @@ routes["/board/:id/topics"] = {
     const form = await req.formData();
     const title = String(form.get("title") ?? "").trim();
     const content = String(form.get("content") ?? "").trim();
-    if (!title || !content || !db.query("SELECT 1 FROM boards WHERE id = ?").get(boardId)) return redirect(`/board/${boardId}`);
-    const row = db.query("INSERT INTO topics (board_id, title, author) VALUES (?, ?, ?) RETURNING id").get(boardId, title, user) as { id: number };
-    const topicId = row.id;
-    db.query("INSERT INTO posts (topic_id, author, content) VALUES (?, ?, ?)").run(topicId, user, content);
+    if (!title || title.length > 120 || !content || content.length > 20_000 || !db.query("SELECT 1 FROM boards WHERE id = ?").get(boardId)) {
+      return html(req, "<h1>Invalid topic</h1><p>Titles are limited to 120 characters and opening posts to 20,000.</p>", 400);
+    }
+    const createTopic = db.transaction(() => {
+      const row = db.query("INSERT INTO topics (board_id, title, author) VALUES (?, ?, ?) RETURNING id").get(boardId, title, user) as { id: number };
+      db.query("INSERT INTO posts (topic_id, author, content) VALUES (?, ?, ?)").run(row.id, user, content);
+      return row.id;
+    });
+    const topicId = createTopic();
     return redirect(`/board/${boardId}/topic/${topicId}`);
   },
 };
@@ -485,7 +564,9 @@ routes["/board/:id/edit"] = {
     const form = await req.formData();
     const name = String(form.get("name") ?? "").trim();
     const description = String(form.get("description") ?? "").trim();
-    if (!name) return redirect(`/board/${boardId}/edit`);
+    if (!name || name.length > 80 || description.length > 500) {
+      return html(req, "<h1>Invalid board</h1><p>Board names are limited to 80 characters and descriptions to 500.</p>", 400);
+    }
     db.query("UPDATE boards SET name = ?, description = ? WHERE id = ?").run(name, description, boardId);
     return redirect(`/board/${boardId}`);
   },
@@ -545,7 +626,9 @@ routes["/board/:id/topic/:tid/posts"] = {
     const topicId = Number(req.params?.tid ?? 0);
     const form = await req.formData();
     const content = String(form.get("content") ?? "").trim();
-    if (!content || !topicOnBoard(boardId, topicId)) return redirect(`/board/${boardId}`);
+    if (!content || content.length > 20_000 || !topicOnBoard(boardId, topicId)) {
+      return html(req, "<h1>Invalid reply</h1><p>Replies must contain 1–20,000 characters.</p>", 400);
+    }
     db.query("INSERT INTO posts (topic_id, author, content) VALUES (?, ?, ?)").run(topicId, user, content);
     const n = (db.query("SELECT COUNT(*) AS c FROM posts WHERE topic_id = ?").get(topicId) as { c: number }).c;
     return redirect(`/board/${boardId}/topic/${topicId}?page=${Math.ceil(n / PAGE_SIZE)}`);
@@ -561,8 +644,10 @@ routes["/board/:id/topic/:tid/delete"] = {
     const board = db.query("SELECT created_by FROM boards WHERE id = ?").get(boardId) as any;
     if (!board || (board.created_by !== user && !isMod(boardId, user))) return redirect(`/board/${boardId}`);
     if (!topicOnBoard(boardId, topicId)) return redirect(`/board/${boardId}`);
-    db.query("DELETE FROM posts WHERE topic_id = ?").run(topicId);
-    db.query("DELETE FROM topics WHERE id = ? AND board_id = ?").run(topicId, boardId);
+    const removeTopic = db.transaction(() => {
+      db.query("DELETE FROM topics WHERE id = ? AND board_id = ?").run(topicId, boardId);
+    });
+    removeTopic();
     return redirect(`/board/${boardId}`);
   },
 };
@@ -578,6 +663,10 @@ routes["/board/:id/topic/:tid/post/:pid/delete"] = {
     const post = db.query("SELECT author FROM posts WHERE id = ? AND topic_id = ?").get(postId, topicId) as any;
     const isModer = board && (board.created_by === user || isMod(boardId, user));
     if (!topicOnBoard(boardId, topicId) || !post || (post.author !== user && !isModer)) return redirect(`/board/${boardId}/topic/${topicId}`);
+    const firstPost = db.query("SELECT id FROM posts WHERE topic_id = ? ORDER BY id ASC LIMIT 1").get(topicId) as { id: number } | null;
+    if (firstPost?.id === postId) {
+      return html(req, "<h1>Cannot delete opening post</h1><p>Delete the entire topic instead, or edit the opening post.</p>", 400);
+    }
     db.query("DELETE FROM posts WHERE id = ?").run(postId);
     return redirect(`/board/${boardId}/topic/${topicId}`);
   },
@@ -598,7 +687,7 @@ routes["/board/:id/mod"] = {
     body += `<h2>Current moderators</h2><ul>`;
     for (const m of mods) {
       body += `<li>${esc(m.username)}${m.username === board.created_by ? " (creator)" : ""}${
-        m.username === user ? "" : ` <form method="post" action="/board/${boardId}/mod/remove/${encodeURIComponent(m.username)}" style="border:none;display:inline" onsubmit="return confirm('Remove moderator?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Remove</button></form>`
+        user !== board.created_by || m.username === board.created_by ? "" : ` <form method="post" action="/board/${boardId}/mod/remove/${encodeURIComponent(m.username)}" style="border:none;display:inline" onsubmit="return confirm('Remove moderator?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Remove</button></form>`
       }</li>`;
     }
     body += `</ul>`;
@@ -663,7 +752,9 @@ routes["/wiki"] = {
     const form = await req.formData();
     const title = String(form.get("title") ?? "").trim();
     const content = String(form.get("content") ?? "").trim();
-    if (!title) return redirect("/wiki");
+    if (!title || title.length > 120 || content.length > 100_000) {
+      return html(req, "<h1>Invalid wiki page</h1><p>Titles are limited to 120 characters and page content to 100,000.</p>", 400);
+    }
     const existing = db.query("SELECT 1 FROM wiki_pages WHERE title = ?").get(title);
     if (existing) {
       db.query("UPDATE wiki_pages SET content = ?, updated_at = datetime('now') WHERE title = ?").run(content, title);
@@ -699,6 +790,9 @@ routes["/wiki/:title"] = {
     const title = safeDecode(req.params?.title ?? "");
     const form = await req.formData();
     const content = String(form.get("content") ?? "").trim();
+    if (!title || title.length > 120 || content.length > 100_000) {
+      return html(req, "<h1>Invalid wiki page</h1><p>Titles are limited to 120 characters and page content to 100,000.</p>", 400);
+    }
     db.query("INSERT INTO wiki_pages (title, content, author) VALUES (?, ?, ?) ON CONFLICT(title) DO UPDATE SET content = excluded.content, updated_at = datetime('now')").run(title, content, user);
     saveRevision(title, content, user);
     return redirect(`/wiki/${encodeURIComponent(title)}`);
@@ -710,19 +804,25 @@ function passwordPage(req: Req, msg = "", cls = ""): Response {
 }
 
 routes["/password"] = {
-  GET: (req) => (currentUser(req) ? passwordPage(req) : redirect("/login")),
+  GET: (req) => {
+    if (!currentUser(req)) return redirect("/login");
+    const changed = new URL(req.url).searchParams.get("changed") === "1";
+    return passwordPage(req, changed ? "Password changed." : "", changed ? "ok" : "");
+  },
   POST: async (req) => {
     const user = currentUser(req);
     if (!user) return redirect("/login");
     const form = await req.formData();
     const next = String(form.get("next") ?? "");
     const row = db.query("SELECT password_hash FROM users WHERE username = ?").get(user) as { password_hash: string };
-    if (!(await Bun.password.verify(String(form.get("current") ?? ""), row.password_hash))) return passwordPage(req, "Current password is wrong.");
-    if (next.length < 8) return passwordPage(req, "New password is too short.");
+    const current = String(form.get("current") ?? "");
+    if (current.length > 1024 || !(await Bun.password.verify(current, row.password_hash))) return passwordPage(req, "Current password is wrong.");
+    if (next.length < 8 || next.length > 1024) return passwordPage(req, "New password must be between 8 and 1,024 characters.");
     db.query("UPDATE users SET password_hash = ? WHERE username = ?").run(await Bun.password.hash(next), user);
-    const mine = req.headers.get("cookie")?.match(/(?:^|;\s*)sid=([^;]+)/)?.[1];
-    for (const [id, s] of sessions) if (s.username === user && id !== mine) sessions.delete(id);
-    return passwordPage(req, "Password changed.", "ok");
+    // Revoke every old session, then issue a fresh session for this browser.
+    db.query("DELETE FROM sessions WHERE username = ?").run(user);
+    const sid = makeSession(user);
+    return redirect("/password?changed=1", sid);
   },
 };
 
@@ -760,7 +860,8 @@ routes["/new-page"] = {
 
 serve({
   development: process.env.NODE_ENV !== "production",
-  fetch: async (req) => {
+  maxRequestBodySize: 1_048_576,
+  fetch: async (req, server) => {
     const url = new URL(req.url);
     const m = matchRoute(url.pathname);
     if (!m) return new Response("Not found", { status: 404 });
@@ -783,6 +884,7 @@ serve({
 
     const r = req as Req;
     r.params = m.params;
+    r.clientIp = server.requestIP(req)?.address ?? "unknown";
     return handler(r);
   },
 });
