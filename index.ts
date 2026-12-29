@@ -551,13 +551,14 @@ serve({
     const handler = req.method === "GET" ? m.handler.GET : m.handler.POST;
     if (!handler) return new Response("Method not allowed", { status: 405 });
 
-    if (req.method === "POST" && url.pathname !== "/register" && url.pathname !== "/login") {
+    if (req.method === "POST") {
       const expected = csrfToken(req);
-      if (!expected) return new Response("Missing session", { status: 403 });
-      const clone = req.clone();
-      const form = await clone.formData();
-      const got = String(form.get("csrf") ?? "");
-      if (!got || !timingSafeEqual(got, expected)) return new Response("Invalid CSRF token", { status: 403 });
+      if (expected) {
+        const clone = req.clone();
+        const form = await clone.formData();
+        const got = String(form.get("csrf") ?? "");
+        if (!got || !timingSafeEqual(got, expected)) return new Response("Invalid CSRF token", { status: 403 });
+      }
     }
 
     const r = req as Req;
