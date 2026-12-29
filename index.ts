@@ -307,6 +307,10 @@ input, textarea { display: block; width: 100%; padding: 5px; border: 1px solid #
 textarea { min-height: 120px; }
 button { cursor: pointer; font: inherit; padding: 3px 12px; }
 button.del { background: none; border: 0; padding: 0; color: #a00; }
+button.link { background: none; border: 0; padding: 0; color: #07b; }
+.links { margin-top: 8px; font-size: 11px; }
+.links a { display: block; margin: 4px 0; }
+.links form { margin: 4px 0; padding: 0; border: 0; background: none; }
 .msg { padding: 8px; background: #ffe6e6; border: 1px solid #f99; } .ok { background: #e6ffe6; border-color: #9c9; }
 .wiki-content { white-space: pre-wrap; overflow-wrap: anywhere; background: #fff; border: 1px solid #ccc; padding: 12px; margin: 12px 0; }
 .small { font-size: 11px; color: #666; }
@@ -617,15 +621,11 @@ routes["/board/:id/topic/:tid"] = {
     if (posts.length === 0) body += `<p>No replies yet.</p>`;
     else {
       for (const [i, p] of posts.entries()) {
-        body += `<article><h3><span>${esc(p.created_at)} UTC</span><span>#${offset + i + 1}</span></h3><div class="post"><aside><strong>${esc(p.author)}</strong></aside><div class="text">${rich(p.content)}`;
-        if (p.author !== user) body += `<div class="actions"><a href="/report/${p.id}">Report</a></div>`;
-        if (amMod || p.author === user) {
-          const base = `/board/${boardId}/topic/${topicId}/post/${p.id}`;
-          body += `<div class="actions">${amMod || isFresh(p.created_at) ? `<a href="${base}/edit">Edit</a> ` : ""}`;
-          if (p.id !== firstId) body += `<form method="post" action="${base}/delete" style="display:inline" onsubmit="return confirm('Delete post?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete</button></form>`;
-          body += `</div>`;
-        }
-        body += `</div></div></article>`;
+        const base = `/board/${boardId}/topic/${topicId}/post/${p.id}`;
+        let links = p.author !== user ? `<a href="/report/${p.id}">Report</a>` : "";
+        if ((amMod || p.author === user) && (amMod || isFresh(p.created_at))) links += `<a href="${base}/edit">Edit</a>`;
+        if ((amMod || p.author === user) && p.id !== firstId) links += `<form method="post" action="${base}/delete" onsubmit="return confirm('Delete post?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><button type="submit" class="del">Delete</button></form>`;
+        body += `<article><h3><span>${esc(p.created_at)} UTC</span><span>#${offset + i + 1}</span></h3><div class="post"><aside><strong>${esc(p.author)}</strong><div class="links">${links}</div></aside><div class="text">${rich(p.content)}</div></div></article>`;
       }
     }
     body += pagerHtml(`/board/${boardId}/topic/${topicId}`, page, PAGE_SIZE, totalPosts);
@@ -957,7 +957,7 @@ function staffLinks(user: string): string {
 }
 
 function actionButton(req: Req, url: string, action: string, id: unknown, label: string): string {
-  return `<form method="post" action="${url}" style="display:inline" onsubmit="return confirm('Are you sure?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="id" value="${esc(id)}"><button type="submit" class="del">${label}</button></form> `;
+  return `<form method="post" action="${url}" style="display:inline" onsubmit="return confirm('Are you sure?')"><input type="hidden" name="csrf" value="${esc(csrfToken(req))}"><input type="hidden" name="action" value="${action}"><input type="hidden" name="id" value="${esc(id)}"><button type="submit" class="${action === "dismiss" || action === "unban" ? "link" : "del"}">${label}</button></form> `;
 }
 
 function removeTopicById(topicId: number): void {
