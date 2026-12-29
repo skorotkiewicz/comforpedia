@@ -4,6 +4,8 @@
   "type": "module",
   "private": true,
   "scripts": {
+    "start": "bun run index.ts",
+    "dev": "NODE_ENV=development bun --watch run index.ts",
     "typecheck": "bun check"
   },
   "devDependencies": {
