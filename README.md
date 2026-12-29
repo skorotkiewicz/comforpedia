@@ -21,6 +21,13 @@ Then open `http://localhost:3000/`.
 - **Delete** your own posts; moderators can delete any post or topic on their board; board creators can delete empty boards.
 - Everything is saved to `forum.sqlite` (created on first run).
 
+## Admin
+
+Set `ADMIN_PASSWORD=<pass>` before starting the server. The first user named `admin` is created automatically with that password. Log in as `admin` to access:
+
+- `/admin` - ban/unban users, delete boards and wiki pages.
+- `/reports` - view and handle reports filed by users on posts.
+
 ## Type check
 
 ```bash
@@ -30,5 +37,4 @@ bun check index.ts
 ## Notes
 
 - Sessions are in-memory only - restarting the server logs everyone out.
-- Set `NODE_ENV=production` to turn off development mode.
-- Set `ADMIN_PASSWORD=<pass>` and run `bun run index.ts` then login with user `admin` and your `<pass>` to access `/admin`
+- Set `NODE_ENV=production` to turn off development mode and enable Secure cookies.
