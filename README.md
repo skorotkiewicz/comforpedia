@@ -2,6 +2,8 @@
 
 A community-built forum and wiki. Starts completely empty - everything (boards, topics, wiki pages, moderators) is created by users after registering.
 
+![](dev/screenshot.png)
+
 ## Run
 
 ```bash
