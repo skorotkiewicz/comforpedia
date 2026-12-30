@@ -40,3 +40,4 @@ bun check index.ts
 
 - Sessions are in-memory only - restarting the server logs everyone out.
 - Set `NODE_ENV=production` to turn off development mode and enable Secure cookies.
+- Set `NOIP=1` to disable IP-based rate limiting (useful behind Tor / single-IP setups).
