@@ -37,6 +37,7 @@ After=network.target
 Type=simple
 WorkingDirectory=/mnt/comforpedia
 # WorkingDirectory=/home/mod/comforpedia
+Environment=ADMIN_PASSWORD=your-secret-password
 ExecStart=/usr/bin/bun start
 Restart=always
 RestartSec=3
@@ -44,6 +45,14 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 ```
+
+Or env file in `[Service]` section:
+
+```ini
+  EnvironmentFile=/etc/comforpedia.env
+```
+
+Then `systemctl daemon-reload && systemctl restart comforpedia`.
 
 ```sh
 # Create /etc/systemd/nspawn/torbox.nspawn 
