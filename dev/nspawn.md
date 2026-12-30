@@ -21,7 +21,7 @@ systemctl enable --now tor
 
 <!--pedia6pzewtieppfela4ytkm2oxzi2lqv4b7xqcm2ovizlotq4nw2sid.onion-->
 
-```sh
+```ini
 # Create /etc/systemd/system/comforpedia.service
 # sudo systemctl daemon-reload
 # sudo systemctl enable --now comforpedia
@@ -54,7 +54,9 @@ Or env file in `[Service]` section:
 
 Then `systemctl daemon-reload && systemctl restart comforpedia`.
 
-```sh
+Systemd-nspawn:
+
+```ini
 # Create /etc/systemd/nspawn/torbox.nspawn 
 [Exec]
 Boot=yes
